@@ -1,5 +1,17 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## 方針
+
+このアプリは、自校専用の「未来手帳」アプリです。
+
+簡単に言えば、週ごとにスケジュールを個人で記入・管理できるものです。
+それに加えて、組織で共有される予定も反映し、学校全体の動きと個人の計画を一つにまとめます。
+
+「予定管理をデジタル化したい」「個人と組織の予定をつなげたい」という思いで、このアプリを作成します。
+
+また、データ基盤にはSupabaseを利用する予定です。
+ユーザー認証にはSupabase Authを利用し、安全に個人ごとの予定と組織の予定を扱える構成を目指します。
+
 ## Getting Started
 
 First, run the development server:
