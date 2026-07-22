@@ -14,6 +14,26 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 ## Getting Started
 
+## Authentication Settings
+
+Googleログインを利用する場合、`.env` に以下を設定してください。
+
+```bash
+NEXT_PUBLIC_SUPABASE_URL=your-supabase-url
+NEXT_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-key
+NEXT_PUBLIC_ALLOWED_EMAILS=@example.com,user2@example.com
+```
+
+`NEXT_PUBLIC_ALLOWED_EMAILS` はカンマ区切りで複数指定できます。
+`@example.com` のように書くとドメイン許可、`user2@example.com` のように書くと個別メール許可です。
+
+画面構成は以下です。
+
+- `/` : サービス説明トップページ
+- `/auth/login` : Googleログインページ
+- `/auth/signup` : 仮の新規登録ページ
+- `/home` : ログイン後のページ
+
 First, run the development server:
 
 ```bash

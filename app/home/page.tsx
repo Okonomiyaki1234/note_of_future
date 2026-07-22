@@ -1,0 +1,331 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { hasAllowedEmailConfig, isAllowedEmail } from "@/lib/auth";
+import { supabase, supabaseEnvError } from "@/lib/supabase";
+
+type UserProfile = {
+	name: string;
+	grade: number | null;
+	class: number | null;
+	number: number | null;
+};
+
+type TodoItem = {
+	id: string;
+	title: string;
+	day: string;
+	tag: string | null;
+	is_week: boolean;
+};
+
+const gradeLabelMap: Record<number, string> = {
+	1: "中学1年",
+	2: "中学2年",
+	3: "中学3年",
+	4: "高校1年",
+	5: "高校2年",
+	6: "高校3年",
+};
+
+function formatGrade(grade: number | null | undefined) {
+	if (!grade) return "未設定";
+	return gradeLabelMap[grade] ?? `${grade}`;
+}
+
+function formatClass(classValue: number | null | undefined) {
+	if (!classValue) return "未設定";
+	if (classValue >= 101 && classValue <= 105) {
+		return String.fromCharCode(64 + (classValue - 100)) + "組";
+	}
+	if (classValue >= 201 && classValue <= 210) {
+		return `${classValue - 200}組`;
+	}
+	return `${classValue}`;
+}
+
+function formatDateLabel(dateValue: string) {
+	const date = new Date(dateValue);
+	if (Number.isNaN(date.getTime())) {
+		return dateValue;
+	}
+	return new Intl.DateTimeFormat("ja-JP", {
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		weekday: "short",
+	}).format(date);
+}
+
+function getLocalTodayDateString() {
+	const now = new Date();
+	const year = now.getFullYear();
+	const month = String(now.getMonth() + 1).padStart(2, "0");
+	const day = String(now.getDate()).padStart(2, "0");
+	return `${year}-${month}-${day}`;
+}
+
+export default function HomePage() {
+	const router = useRouter();
+	const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+	const [email, setEmail] = useState<string | null>(null);
+	const [profile, setProfile] = useState<UserProfile | null>(null);
+	const [overdueTodos, setOverdueTodos] = useState<TodoItem[]>([]);
+	const [todayTodos, setTodayTodos] = useState<TodoItem[]>([]);
+	const [upcomingTodos, setUpcomingTodos] = useState<TodoItem[]>([]);
+	const [todayDoneCount, setTodayDoneCount] = useState(0);
+	const [todayTotalCount, setTodayTotalCount] = useState(0);
+	const [overdueIncompleteCount, setOverdueIncompleteCount] = useState(0);
+
+	useEffect(() => {
+		let isMounted = true;
+
+		const guardRoute = async () => {
+			if (supabaseEnvError) {
+				router.replace("/auth/login?reason=env_missing");
+				return;
+			}
+
+			const { data, error } = await supabase.auth.getUser();
+			const user = data.user;
+
+			if (!isMounted) {
+				return;
+			}
+
+			if (error || !user) {
+				router.replace("/auth/login");
+				return;
+			}
+
+			if (!hasAllowedEmailConfig() || !isAllowedEmail(user.email)) {
+				await supabase.auth.signOut();
+				router.replace("/auth/login?reason=unauthorized");
+				return;
+			}
+
+			const todayDate = getLocalTodayDateString();
+
+			const [
+				{ data: userProfile },
+				{ data: overdue },
+				{ data: today },
+				{ data: upcoming },
+				{ count: doneTodayCount },
+				{ count: totalTodayCount },
+				{ count: overdueCount },
+			] = await Promise.all([
+				supabase
+					.from("users")
+					.select("name, grade, class, number")
+					.eq("id", user.id)
+					.maybeSingle(),
+				supabase
+					.from("day_to_do")
+					.select("id, title, day, tag, is_week")
+					.eq("user_id", user.id)
+					.eq("is_done", false)
+					.lt("day", todayDate)
+					.order("day", { ascending: true })
+					.limit(50),
+				supabase
+					.from("day_to_do")
+					.select("id, title, day, tag, is_week")
+					.eq("user_id", user.id)
+					.eq("is_done", false)
+					.eq("day", todayDate)
+					.order("day", { ascending: true }),
+				supabase
+					.from("day_to_do")
+					.select("id, title, day, tag, is_week")
+					.eq("user_id", user.id)
+					.eq("is_done", false)
+					.gt("day", todayDate)
+					.order("day", { ascending: true })
+					.limit(50),
+				supabase
+					.from("day_to_do")
+					.select("id", { count: "exact", head: true })
+					.eq("user_id", user.id)
+					.eq("day", todayDate)
+					.eq("is_done", true),
+				supabase
+					.from("day_to_do")
+					.select("id", { count: "exact", head: true })
+					.eq("user_id", user.id)
+					.eq("day", todayDate),
+				supabase
+					.from("day_to_do")
+					.select("id", { count: "exact", head: true })
+					.eq("user_id", user.id)
+					.eq("is_done", false)
+					.lt("day", todayDate),
+			]);
+
+			setEmail(user.email ?? null);
+			setProfile(userProfile ?? null);
+			setOverdueTodos((overdue as TodoItem[] | null) ?? []);
+			setTodayTodos((today as TodoItem[] | null) ?? []);
+			setUpcomingTodos((upcoming as TodoItem[] | null) ?? []);
+			setTodayDoneCount(doneTodayCount ?? 0);
+			setTodayTotalCount(totalTodayCount ?? 0);
+			setOverdueIncompleteCount(overdueCount ?? 0);
+			setIsCheckingAuth(false);
+		};
+
+		guardRoute();
+
+		return () => {
+			isMounted = false;
+		};
+	}, [router]);
+
+	const handleLogout = async () => {
+		await supabase.auth.signOut();
+		router.replace("/auth/login");
+	};
+
+	if (isCheckingAuth) {
+		return (
+			<main className="flex min-h-screen items-center justify-center bg-slate-50 px-6">
+				<p className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm text-slate-700 shadow-sm">
+					認証を確認中...
+				</p>
+			</main>
+		);
+	}
+
+	return (
+		<main className="min-h-screen bg-slate-50 px-6 py-8">
+			<div className="mx-auto flex w-full max-w-5xl flex-col gap-6">
+				<header className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+					<div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+						<div>
+							<h1 className="text-xl font-semibold text-slate-900">Home</h1>
+							<p className="mt-1 text-sm text-slate-500">ログインユーザー情報</p>
+						</div>
+						<button
+							type="button"
+							onClick={handleLogout}
+							className="inline-flex items-center justify-center rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100"
+						>
+							ログアウト
+						</button>
+					</div>
+
+					<div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+						<div className="rounded-xl bg-slate-100 px-4 py-3">
+							<p className="text-xs text-slate-500">ログイン中ユーザーネーム</p>
+							<p className="mt-1 text-sm font-semibold text-slate-900">
+								{profile?.name ?? (email ? email.split("@")[0] : "未設定")}
+							</p>
+						</div>
+						<div className="rounded-xl bg-slate-100 px-4 py-3">
+							<p className="text-xs text-slate-500">学年</p>
+							<p className="mt-1 text-sm font-semibold text-slate-900">
+								{formatGrade(profile?.grade)}
+							</p>
+						</div>
+						<div className="rounded-xl bg-slate-100 px-4 py-3">
+							<p className="text-xs text-slate-500">クラス</p>
+							<p className="mt-1 text-sm font-semibold text-slate-900">
+								{formatClass(profile?.class)}
+							</p>
+						</div>
+						<div className="rounded-xl bg-slate-100 px-4 py-3">
+							<p className="text-xs text-slate-500">出席番号</p>
+							<p className="mt-1 text-sm font-semibold text-slate-900">
+								{profile?.number ?? "未設定"}
+							</p>
+						</div>
+						<div className="rounded-xl bg-sky-50 px-4 py-3">
+							<p className="text-xs text-slate-500">今日の完了済みToDo / 今日の全ToDo</p>
+							<p className="mt-1 text-sm font-semibold text-slate-900">
+								{todayDoneCount} / {todayTotalCount}
+							</p>
+						</div>
+						<div className="rounded-xl bg-rose-50 px-4 py-3">
+							<p className="text-xs text-slate-500">過去の未完了ToDoの数</p>
+							<p className="mt-1 text-sm font-semibold text-slate-900">{overdueIncompleteCount}</p>
+						</div>
+					</div>
+				</header>
+
+				<section className="grid gap-6 lg:grid-cols-2">
+					<article className="rounded-2xl border border-sky-200 bg-white p-5 shadow-sm lg:col-span-2">
+						<h2 className="text-lg font-semibold text-sky-700">今日が期限の未完了ToDo</h2>
+						<p className="mt-1 text-sm text-slate-500">
+							今日が期限の未完了ToDoを件数制限なしで表示します。
+						</p>
+						<div className="mt-4 space-y-2">
+							{todayTodos.length === 0 ? (
+								<p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-500">
+									表示対象のToDoはありません。
+								</p>
+							) : (
+								todayTodos.map((todo) => (
+									<div key={todo.id} className="rounded-xl border border-sky-100 bg-sky-50/40 px-4 py-3">
+										<p className="text-sm font-semibold text-slate-900">{todo.title}</p>
+										<p className="mt-1 text-xs text-slate-600">
+											期限: {formatDateLabel(todo.day)}
+											{todo.tag ? ` / タグ: ${todo.tag}` : ""}
+										</p>
+									</div>
+								))
+							)}
+						</div>
+					</article>
+                    
+					<article className="rounded-2xl border border-rose-200 bg-white p-5 shadow-sm">
+						<h2 className="text-lg font-semibold text-rose-700">期限切れの未完了ToDo</h2>
+						<p className="mt-1 text-sm text-slate-500">
+							今日より過去の未完了ToDoを表示します（最大50件）。
+						</p>
+						<div className="mt-4 max-h-[320px] space-y-2 overflow-y-auto pr-1">
+							{overdueTodos.length === 0 ? (
+								<p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-500">
+									表示対象のToDoはありません。
+								</p>
+							) : (
+								overdueTodos.map((todo) => (
+									<div key={todo.id} className="rounded-xl border border-rose-100 bg-rose-50/40 px-4 py-3">
+										<p className="text-sm font-semibold text-slate-900">{todo.title}</p>
+										<p className="mt-1 text-xs text-slate-600">
+											期限: {formatDateLabel(todo.day)}
+											{todo.tag ? ` / タグ: ${todo.tag}` : ""}
+										</p>
+									</div>
+								))
+							)}
+						</div>
+					</article>
+
+					<article className="rounded-2xl border border-amber-200 bg-white p-5 shadow-sm">
+						<h2 className="text-lg font-semibold text-amber-700">期限前の未完了ToDo</h2>
+						<p className="mt-1 text-sm text-slate-500">
+							今日より未来の未完了ToDoを時系列で表示します（最大50件）。
+						</p>
+						<div className="mt-4 max-h-[320px] space-y-2 overflow-y-auto pr-1">
+							{upcomingTodos.length === 0 ? (
+								<p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-500">
+									表示対象のToDoはありません。
+								</p>
+							) : (
+								upcomingTodos.map((todo) => (
+									<div key={todo.id} className="rounded-xl border border-amber-100 bg-amber-50/40 px-4 py-3">
+										<p className="text-sm font-semibold text-slate-900">{todo.title}</p>
+										<p className="mt-1 text-xs text-slate-600">
+											期限: {formatDateLabel(todo.day)}
+											{todo.tag ? ` / タグ: ${todo.tag}` : ""}
+										</p>
+									</div>
+								))
+							)}
+						</div>
+					</article>
+				</section>
+			</div>
+		</main>
+	);
+}
