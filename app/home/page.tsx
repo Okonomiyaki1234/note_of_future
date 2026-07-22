@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { hasAllowedEmailConfig, isAllowedEmail } from "@/lib/auth";
 import { supabase, supabaseEnvError } from "@/lib/supabase";
@@ -251,6 +252,23 @@ export default function HomePage() {
 						</div>
 					</div>
 				</header>
+
+				<section className="rounded-2xl border border-sky-200 bg-sky-50 p-5 shadow-sm">
+					<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+						<div>
+							<h2 className="text-lg font-semibold text-slate-900">メイン機能: 週予定</h2>
+							<p className="mt-1 text-sm text-slate-600">
+								週の予定確認・編集は週予定ページから行えます。
+							</p>
+						</div>
+						<Link
+							href="/week"
+							className="inline-flex items-center justify-center rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-sky-700"
+						>
+							週予定へ移動
+						</Link>
+					</div>
+				</section>
 
 				<section className="grid gap-6 lg:grid-cols-2">
 					<article className="rounded-2xl border border-sky-200 bg-white p-5 shadow-sm lg:col-span-2">
