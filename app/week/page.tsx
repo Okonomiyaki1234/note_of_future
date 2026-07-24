@@ -73,6 +73,24 @@ type EditorState = {
 	itemIndex: number | null;
 };
 
+type DayTodoRow = {
+	id: string;
+	day: string;
+	title: string;
+	tag: string | null;
+	is_done: boolean;
+};
+
+type TodoEditorState = {
+	open: boolean;
+	scope: "daily" | "weekly";
+	dayIndex: number;
+	todoId: string | null;
+	title: string;
+	tag: string;
+	isDone: boolean;
+};
+
 function formatDate(date: Date) {
 	const y = date.getFullYear();
 	const m = String(date.getMonth() + 1).padStart(2, "0");
@@ -238,6 +256,7 @@ function roundToNearest30Minutes(minutes: number) {
 }
 
 const DEFAULT_PERSONAL_COLOR = "#2563eb";
+const WEEK_TODO_UNTAGGED = "未分類";
 
 export default function WeekPage() {
 	const router = useRouter();
@@ -259,6 +278,18 @@ export default function WeekPage() {
 	const [personalRows, setPersonalRows] = useState<PersonalScheduleRow[]>([]);
 	const [groupRows, setGroupRows] = useState<GroupScheduleRow[]>([]);
 	const [groupMap, setGroupMap] = useState<Map<string, GroupRow>>(new Map());
+	const [dayTodosByDate, setDayTodosByDate] = useState<Record<string, DayTodoRow[]>>({});
+	const [weekTodosByTag, setWeekTodosByTag] = useState<Record<string, DayTodoRow[]>>({});
+	const [updatingTodoIds, setUpdatingTodoIds] = useState<string[]>([]);
+	const [todoEditor, setTodoEditor] = useState<TodoEditorState>({
+		open: false,
+		scope: "daily",
+		dayIndex: 0,
+		todoId: null,
+		title: "",
+		tag: "",
+		isDone: false,
+	});
 	const [editor, setEditor] = useState<EditorState>({
 		open: false,
 		dayIndex: 0,
@@ -279,6 +310,7 @@ export default function WeekPage() {
 	);
 
 	const weekDateTexts = useMemo(() => weekDates.map((d) => formatDate(d)), [weekDates]);
+	const weekTodoTags = useMemo(() => Object.keys(weekTodosByTag).sort((a, b) => a.localeCompare(b)), [weekTodosByTag]);
 
 	useEffect(() => {
 		let isMounted = true;
@@ -334,6 +366,8 @@ export default function WeekPage() {
 				setPersonalRows([]);
 				setGroupRows([]);
 				setGroupMap(new Map());
+				setDayTodosByDate({});
+				setWeekTodosByTag({});
 				setIsLoadingSchedule(false);
 				setIsCheckingAuth(false);
 				return;
@@ -341,7 +375,7 @@ export default function WeekPage() {
 
 			const groupIds = (memberships ?? []).map((row: { group_id: string }) => row.group_id);
 
-			const queries: Array<PromiseLike<{ data: unknown; error: { message: string } | null }>> = [
+			const [personalResult, groupResult, groupsResult, todosResult, weekTodosResult] = await Promise.all([
 				supabase
 					.from("personal_schedule")
 					.select("id, day, color, content")
@@ -355,28 +389,48 @@ export default function WeekPage() {
 					.gte("day", weekStartText)
 					.lte("day", weekEndText)
 					.order("day", { ascending: true }),
-			];
-
-			queries.push(
 				groupIds.length === 0
 					? Promise.resolve({ data: [], error: null })
-					: supabase.from("groups").select("id, name, type").in("id", groupIds)
-			);
-
-			const [personalResult, groupResult, groupsResult] = await Promise.all(queries);
+					: supabase.from("groups").select("id, name, type").in("id", groupIds),
+				supabase
+					.from("day_to_do")
+					.select("id, day, title, tag, is_done")
+					.eq("user_id", user.id)
+					.eq("is_week", false)
+					.gte("day", weekStartText)
+					.lte("day", weekEndText)
+					.order("day", { ascending: true }),
+				supabase
+					.from("day_to_do")
+					.select("id, day, title, tag, is_done")
+					.eq("user_id", user.id)
+					.eq("is_week", true)
+					.eq("day", weekStartText)
+					.order("tag", { ascending: true }),
+			]);
 
 			if (!isMounted) return;
 
-			if (personalResult.error || groupResult.error || groupsResult.error) {
+			if (
+				personalResult.error ||
+				groupResult.error ||
+				groupsResult.error ||
+				todosResult.error ||
+				weekTodosResult.error
+			) {
 				setErrorMessage(
 					personalResult.error?.message ??
 						groupResult.error?.message ??
 						groupsResult.error?.message ??
+						todosResult.error?.message ??
+						weekTodosResult.error?.message ??
 						"予定取得に失敗しました"
 				);
 				setPersonalRows([]);
 				setGroupRows([]);
 				setGroupMap(new Map());
+				setDayTodosByDate({});
+				setWeekTodosByTag({});
 				setIsLoadingSchedule(false);
 				setIsCheckingAuth(false);
 				return;
@@ -389,9 +443,39 @@ export default function WeekPage() {
 					? []
 					: groupRowsRaw.filter((row) => groupIds.includes(row.group_id));
 			const groups = (groupsResult.data as GroupRow[] | null) ?? [];
+			const todos = (todosResult.data as DayTodoRow[] | null) ?? [];
+			const weekTodos = (weekTodosResult.data as DayTodoRow[] | null) ?? [];
+			const groupedTodos: Record<string, DayTodoRow[]> = {};
+			const groupedWeekTodos: Record<string, DayTodoRow[]> = {};
+			for (const dateText of weekDateTexts) {
+				groupedTodos[dateText] = [];
+			}
+			for (const todo of todos) {
+				if (!groupedTodos[todo.day]) {
+					groupedTodos[todo.day] = [];
+				}
+				groupedTodos[todo.day].push(todo);
+			}
+			for (const todo of weekTodos) {
+				const tagKey = todo.tag?.trim() ? todo.tag.trim() : WEEK_TODO_UNTAGGED;
+				if (!groupedWeekTodos[tagKey]) {
+					groupedWeekTodos[tagKey] = [];
+				}
+				groupedWeekTodos[tagKey].push(todo);
+			}
+			for (const tagKey of Object.keys(groupedWeekTodos)) {
+				groupedWeekTodos[tagKey].sort((a, b) => {
+					if (a.is_done !== b.is_done) {
+						return Number(a.is_done) - Number(b.is_done);
+					}
+					return a.title.localeCompare(b.title);
+				});
+			}
 			setPersonalRows(personalRows);
 			setGroupRows(groupRows);
 			setGroupMap(new Map(groups.map((group) => [group.id, group])));
+			setDayTodosByDate(groupedTodos);
+			setWeekTodosByTag(groupedWeekTodos);
 			setIsLoadingSchedule(false);
 			setIsCheckingAuth(false);
 		};
@@ -408,6 +492,7 @@ export default function WeekPage() {
 		router,
 		selectedWeekEnd,
 		selectedWeekStart,
+		weekDateTexts,
 		weekDates,
 	]);
 
@@ -490,7 +575,12 @@ export default function WeekPage() {
 		setEditor((prev) => ({ ...prev, open: false }));
 	};
 
+	const closeTodoEditor = () => {
+		setTodoEditor((prev) => ({ ...prev, open: false }));
+	};
+
 	const openEditorForCreate = (dayIndex: number, startMinutes: number) => {
+		closeTodoEditor();
 		const normalizedStart = Math.max(0, Math.min(23 * 60 + 30, roundToNearest30Minutes(startMinutes)));
 		const normalizedEnd = Math.min(24 * 60, normalizedStart + 60);
 		setEditor({
@@ -507,6 +597,7 @@ export default function WeekPage() {
 
 	const openEditorForEdit = (event: CalendarEvent) => {
 		if (event.source !== "personal") return;
+		closeTodoEditor();
 		setEditor({
 			open: true,
 			dayIndex: event.dayIndex,
@@ -526,6 +617,67 @@ export default function WeekPage() {
 		const ratio = Math.max(0, Math.min(1, y / rect.height));
 		const minutes = START_HOUR * 60 + ratio * TOTAL_MINUTES;
 		openEditorForCreate(dayIndex, minutes);
+	};
+
+	const openTodoEditorForCreate = (dayIndex: number) => {
+		closeEditor();
+		setTodoEditor({
+			open: true,
+			scope: "daily",
+			dayIndex,
+			todoId: null,
+			title: "",
+			tag: "",
+			isDone: false,
+		});
+	};
+
+	const openTodoEditorForEdit = (todo: DayTodoRow, dayIndex: number) => {
+		closeEditor();
+		setTodoEditor({
+			open: true,
+			scope: "daily",
+			dayIndex,
+			todoId: todo.id,
+			title: todo.title,
+			tag: todo.tag ?? "",
+			isDone: todo.is_done,
+		});
+	};
+
+	const openWeekTodoEditorForCreate = () => {
+		closeEditor();
+		setTodoEditor({
+			open: true,
+			scope: "weekly",
+			dayIndex: 0,
+			todoId: null,
+			title: "",
+			tag: "",
+			isDone: false,
+		});
+	};
+
+	const openWeekTodoEditorForEdit = (todo: DayTodoRow) => {
+		closeEditor();
+		setTodoEditor({
+			open: true,
+			scope: "weekly",
+			dayIndex: 0,
+			todoId: todo.id,
+			title: todo.title,
+			tag: todo.tag ?? "",
+			isDone: todo.is_done,
+		});
+	};
+
+	const handleTodoCellClick = (dayIndex: number, e: MouseEvent<HTMLDivElement>) => {
+		if (mode !== "edit") return;
+		const target = e.target as HTMLElement;
+		if (target.closest("input,button,a")) {
+			return;
+		}
+		openTodoEditorForCreate(dayIndex);
 	};
 
 	const handleSavePersonalEvent = async () => {
@@ -689,6 +841,129 @@ export default function WeekPage() {
 		setReloadKey((prev) => prev + 1);
 	};
 
+	const handleToggleTodoDone = async (todoId: string, nextDone: boolean) => {
+		if (!currentUserId || updatingTodoIds.includes(todoId)) {
+			return;
+		}
+
+		setErrorMessage(null);
+		setUpdatingTodoIds((prev) => [...prev, todoId]);
+
+		setDayTodosByDate((prev) => {
+			const updated: Record<string, DayTodoRow[]> = {};
+			for (const key of Object.keys(prev)) {
+				updated[key] = prev[key].map((todo) =>
+					todo.id === todoId ? { ...todo, is_done: nextDone } : todo
+				);
+			}
+			return updated;
+		});
+
+		setWeekTodosByTag((prev) => {
+			const updated: Record<string, DayTodoRow[]> = {};
+			for (const key of Object.keys(prev)) {
+				updated[key] = prev[key].map((todo) =>
+					todo.id === todoId ? { ...todo, is_done: nextDone } : todo
+				);
+			}
+			return updated;
+		});
+
+		const { error } = await supabase
+			.from("day_to_do")
+			.update({ is_done: nextDone })
+			.eq("id", todoId)
+			.eq("user_id", currentUserId);
+
+		setUpdatingTodoIds((prev) => prev.filter((id) => id !== todoId));
+
+		if (error) {
+			setErrorMessage(`ToDo更新に失敗しました: ${error.message}`);
+			setReloadKey((prev) => prev + 1);
+		}
+	};
+
+	const handleSaveTodo = async () => {
+		if (!currentUserId) {
+			setErrorMessage("ユーザー情報が取得できないため保存できません。");
+			return;
+		}
+
+		const day =
+			todoEditor.scope === "weekly"
+				? formatDate(selectedWeekStart)
+				: weekDateTexts[todoEditor.dayIndex];
+		const title = todoEditor.title.trim();
+		const tagText = todoEditor.tag.trim();
+		if (!day) {
+			setErrorMessage("対象日の取得に失敗しました。");
+			return;
+		}
+		if (!title) {
+			setErrorMessage("ToDo名を入力してください。");
+			return;
+		}
+
+		setErrorMessage(null);
+		setIsSaving(true);
+
+		let resultError: { message: string } | null = null;
+		if (todoEditor.todoId) {
+			const { error } = await supabase
+				.from("day_to_do")
+				.update({
+					title,
+					tag: tagText || null,
+					is_done: todoEditor.isDone,
+				})
+				.eq("id", todoEditor.todoId)
+				.eq("user_id", currentUserId);
+			resultError = error;
+		} else {
+			const { error } = await supabase.from("day_to_do").insert({
+				user_id: currentUserId,
+				day,
+				title,
+				tag: tagText || null,
+				is_done: false,
+				is_week: todoEditor.scope === "weekly",
+			});
+			resultError = error;
+		}
+
+		setIsSaving(false);
+		if (resultError) {
+			setErrorMessage(`ToDo保存に失敗しました: ${resultError.message}`);
+			return;
+		}
+
+		closeTodoEditor();
+		setReloadKey((prev) => prev + 1);
+	};
+
+	const handleDeleteTodo = async () => {
+		if (!currentUserId || !todoEditor.todoId) {
+			return;
+		}
+
+		setErrorMessage(null);
+		setIsSaving(true);
+		const { error } = await supabase
+			.from("day_to_do")
+			.delete()
+			.eq("id", todoEditor.todoId)
+			.eq("user_id", currentUserId);
+		setIsSaving(false);
+
+		if (error) {
+			setErrorMessage(`ToDo削除に失敗しました: ${error.message}`);
+			return;
+		}
+
+		closeTodoEditor();
+		setReloadKey((prev) => prev + 1);
+	};
+
 	if (isCheckingAuth) {
 		return (
 			<main className="flex min-h-screen items-center justify-center bg-slate-50 px-6">
@@ -716,6 +991,7 @@ export default function WeekPage() {
 								onClick={() => {
 									setMode("view");
 									setEditor((prev) => ({ ...prev, open: false }));
+									setTodoEditor((prev) => ({ ...prev, open: false }));
 								}}
 								className={`rounded-lg px-3 py-2 text-sm font-semibold ${
 									mode === "view"
@@ -764,7 +1040,7 @@ export default function WeekPage() {
 					</p>
 					{mode === "edit" && (
 						<p className="mt-2 rounded-lg bg-sky-50 px-3 py-2 text-xs text-sky-700">
-							空いているグリッドをクリック/タップで個人予定を追加、青色の個人予定をクリック/タップで編集できます。
+							時間グリッドクリックで予定追加、ToDo行クリックでToDo追加に自動切替されます。既存の個人予定やToDoをクリックすると編集できます。
 						</p>
 					)}
 					<p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
@@ -777,6 +1053,66 @@ export default function WeekPage() {
 						{errorMessage}
 					</section>
 				)}
+
+				<section className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm">
+					<div className="flex items-center justify-between gap-3">
+						<h2 className="text-base font-semibold text-slate-900">週のToDo</h2>
+						{mode === "edit" && (
+							<button
+								type="button"
+								onClick={openWeekTodoEditorForCreate}
+								className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+							>
+								+ 週ToDoを追加
+							</button>
+						)}
+					</div>
+					{weekTodoTags.length === 0 ? (
+						<p className="mt-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-500">
+							この週のToDoはありません。
+						</p>
+					) : (
+						<div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+							{weekTodoTags.map((tag) => {
+								const todos = weekTodosByTag[tag] ?? [];
+								return (
+									<section key={tag} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+										<h3 className="text-sm font-semibold text-slate-800">#{tag}</h3>
+										<div className="mt-2 space-y-2">
+											{todos.map((todo) => {
+												const isUpdating = updatingTodoIds.includes(todo.id);
+												return (
+													<label
+														key={todo.id}
+														onClick={(e) => {
+															e.stopPropagation();
+															if (mode === "edit") {
+																openWeekTodoEditorForEdit(todo);
+															}
+														}}
+														className="flex items-start gap-2 rounded-lg border border-slate-200 bg-white px-2 py-2 text-sm"
+													>
+														<input
+															type="checkbox"
+															checked={todo.is_done}
+															disabled={isUpdating}
+															onClick={(e) => e.stopPropagation()}
+															onChange={(e) => handleToggleTodoDone(todo.id, e.target.checked)}
+															className="mt-0.5 h-4 w-4"
+														/>
+														<span className={todo.is_done ? "text-slate-400 line-through" : "text-slate-700"}>
+															{todo.title}
+														</span>
+													</label>
+												);
+											})}
+										</div>
+									</section>
+								);
+							})}
+						</div>
+					)}
+				</section>
 
 				{editor.open && (
 					<section className="rounded-2xl border border-sky-200 bg-white p-4 shadow-sm">
@@ -862,18 +1198,155 @@ export default function WeekPage() {
 					</section>
 				)}
 
+				{todoEditor.open && (
+					<section className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm">
+						<div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+							<div>
+								<h2 className="text-base font-semibold text-slate-900">
+									{todoEditor.todoId
+										? todoEditor.scope === "weekly"
+											? "週ToDoを編集"
+											: "ToDoを編集"
+										: todoEditor.scope === "weekly"
+											? "週ToDoを追加"
+											: "ToDoを追加"}
+								</h2>
+								<p className="mt-1 text-xs text-slate-500">
+									{todoEditor.scope === "weekly"
+										? `対象週: ${displayDateLabel(selectedWeekStart)} - ${displayDateLabel(selectedWeekEnd)}`
+										: `対象日: ${displayDateLabel(weekDates[todoEditor.dayIndex])}`}
+								</p>
+							</div>
+							<div className="flex items-center gap-2">
+								<button
+									type="button"
+									onClick={closeTodoEditor}
+									className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+								>
+									キャンセル
+								</button>
+								{todoEditor.todoId && (
+									<button
+										type="button"
+										onClick={handleDeleteTodo}
+										disabled={isSaving}
+										className="rounded-lg border border-rose-300 px-3 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60"
+									>
+										削除
+									</button>
+								)}
+								<button
+									type="button"
+									onClick={handleSaveTodo}
+									disabled={isSaving}
+									className="rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
+								>
+									{isSaving ? "保存中..." : "保存"}
+								</button>
+							</div>
+						</div>
+
+						<div className="mt-4 grid gap-3 md:grid-cols-3">
+							<label className="block md:col-span-2">
+								<span className="mb-1 block text-xs font-semibold text-slate-600">ToDo名</span>
+								<input
+									type="text"
+									value={todoEditor.title}
+									onChange={(e) => setTodoEditor((prev) => ({ ...prev, title: e.target.value }))}
+									className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-800 outline-none focus:border-emerald-400"
+									placeholder="ToDo名"
+								/>
+							</label>
+							<label className="block">
+								<span className="mb-1 block text-xs font-semibold text-slate-600">タグ</span>
+								<input
+									type="text"
+									value={todoEditor.tag}
+									onChange={(e) => setTodoEditor((prev) => ({ ...prev, tag: e.target.value }))}
+									className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-800 outline-none focus:border-emerald-400"
+									placeholder="任意"
+								/>
+							</label>
+						</div>
+					</section>
+				)}
+
 				<section className="overflow-auto rounded-2xl border border-slate-200 bg-white shadow-sm max-h-[78vh]">
 					<div className="w-full min-w-[860px]">
-						<div className="sticky top-0 z-30 grid border-b border-slate-200" style={{ gridTemplateColumns: "72px repeat(7, minmax(120px, 1fr))" }}>
-							<div className="sticky left-0 z-40 bg-slate-50 px-2 py-3 text-center text-xs font-semibold text-slate-500">時刻</div>
-							{weekDates.map((date, idx) => (
-								<div key={idx} className="border-l border-slate-200 bg-slate-50 px-2 py-3 text-center">
-									<p className={`text-xs font-semibold ${getWeekendHeaderClass(idx)}`}>{DAY_LABELS[idx]}</p>
-									<p className={`mt-1 text-xs ${idx === 5 ? "text-sky-500" : idx === 6 ? "text-rose-500" : "text-slate-600"}`}>
-										{displayDateLabel(date)}
-									</p>
+						<div className="sticky top-0 z-40 bg-white">
+							<div className="grid border-b border-slate-200" style={{ gridTemplateColumns: "72px repeat(7, minmax(120px, 1fr))" }}>
+								<div className="sticky left-0 z-50 bg-slate-50 px-2 py-3 text-center text-xs font-semibold text-slate-500">時刻</div>
+								{weekDates.map((date, idx) => (
+									<div key={idx} className="border-l border-slate-200 bg-slate-50 px-2 py-3 text-center">
+										<p className={`text-xs font-semibold ${getWeekendHeaderClass(idx)}`}>{DAY_LABELS[idx]}</p>
+										<p className={`mt-1 text-xs ${idx === 5 ? "text-sky-500" : idx === 6 ? "text-rose-500" : "text-slate-600"}`}>
+											{displayDateLabel(date)}
+										</p>
+									</div>
+								))}
+							</div>
+
+							<div className="grid border-b border-slate-200 bg-white" style={{ gridTemplateColumns: "72px repeat(7, minmax(120px, 1fr))" }}>
+								<div className="sticky left-0 z-40 border-r border-slate-200 bg-slate-50 px-2 py-3 text-center text-xs font-semibold text-slate-500">
+									ToDo
 								</div>
-							))}
+								{weekDateTexts.map((dateText, dayIdx) => {
+									const todos = dayTodosByDate[dateText] ?? [];
+									return (
+										<div
+											key={`todo-${dateText}`}
+											onClick={(e) => handleTodoCellClick(dayIdx, e)}
+											className={`border-l border-slate-200 px-2 py-2 ${mode === "edit" ? "cursor-copy" : ""}`}
+										>
+											<div className="max-h-36 space-y-2 overflow-y-auto pr-1">
+												{todos.length === 0 ? (
+													<div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2 py-1.5 text-[11px] text-slate-400">
+														ToDoなし
+													</div>
+												) : (
+													todos.map((todo) => {
+														const isUpdating = updatingTodoIds.includes(todo.id);
+														return (
+															<div
+																key={todo.id}
+																onClick={(e) => {
+																	e.stopPropagation();
+																	if (mode === "edit") {
+																		openTodoEditorForEdit(todo, dayIdx);
+																	}
+																}}
+																className={`rounded-lg border border-slate-200 bg-white px-2 py-1.5 shadow-sm ${mode === "edit" ? "cursor-pointer" : ""}`}
+															>
+																<div className="flex items-start gap-1.5 text-[11px] text-slate-700">
+																	<input
+																		type="checkbox"
+																		checked={todo.is_done}
+																		disabled={isUpdating}
+																		onClick={(e) => e.stopPropagation()}
+																		onChange={(e) => handleToggleTodoDone(todo.id, e.target.checked)}
+																		className="mt-0.5 h-3.5 w-3.5"
+																	/>
+																	<span className={`${todo.is_done ? "line-through text-slate-400" : "text-slate-700"}`}>
+																		{todo.title}
+																		{todo.tag ? ` (${todo.tag})` : ""}
+																	</span>
+																</div>
+															</div>
+														);
+													})
+												)}
+												<div
+													className={`rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2 py-1.5 text-[11px] text-slate-400 ${
+														mode === "edit" ? "hover:bg-slate-100" : ""
+													}`}
+												>
+													{mode === "edit" ? "+ ToDoを追加" : " "}
+												</div>
+											</div>
+										</div>
+									);
+								})}
+							</div>
 						</div>
 
 						<div className="grid" style={{ gridTemplateColumns: "72px repeat(7, minmax(120px, 1fr))" }}>
