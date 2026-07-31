@@ -81,6 +81,14 @@ type DayTodoRow = {
 	is_done: boolean;
 };
 
+type DayReflectionRow = {
+	id: string;
+	day: string;
+	text: string | null;
+	is_week: boolean;
+	comment: string | null;
+};
+
 type TodoEditorState = {
 	open: boolean;
 	scope: "daily" | "weekly";
@@ -257,6 +265,7 @@ function roundToNearest30Minutes(minutes: number) {
 
 const DEFAULT_PERSONAL_COLOR = "#2563eb";
 const WEEK_TODO_UNTAGGED = "未分類";
+const INTERNAL_SCROLL_STORAGE_KEY = "week:internalScrollEnabled";
 
 export default function WeekPage() {
 	const router = useRouter();
@@ -274,12 +283,23 @@ export default function WeekPage() {
 	const [selectedWeekStart, setSelectedWeekStart] = useState<Date>(currentWeekStart);
 	const [currentUserId, setCurrentUserId] = useState<string | null>(null);
 	const [mode, setMode] = useState<Mode>("view");
+	const [isInternalScrollEnabled, setIsInternalScrollEnabled] = useState<boolean>(() => {
+		if (typeof window === "undefined") {
+			return true;
+		}
+		return window.localStorage.getItem(INTERNAL_SCROLL_STORAGE_KEY) !== "0";
+	});
 	const [reloadKey, setReloadKey] = useState(0);
 	const [personalRows, setPersonalRows] = useState<PersonalScheduleRow[]>([]);
 	const [groupRows, setGroupRows] = useState<GroupScheduleRow[]>([]);
 	const [groupMap, setGroupMap] = useState<Map<string, GroupRow>>(new Map());
 	const [dayTodosByDate, setDayTodosByDate] = useState<Record<string, DayTodoRow[]>>({});
 	const [weekTodosByTag, setWeekTodosByTag] = useState<Record<string, DayTodoRow[]>>({});
+	const [dayReflectionsByDate, setDayReflectionsByDate] = useState<Record<string, DayReflectionRow | null>>({});
+	const [dailyReflectionDrafts, setDailyReflectionDrafts] = useState<Record<string, string>>({});
+	const [weekReflection, setWeekReflection] = useState<DayReflectionRow | null>(null);
+	const [weekReflectionDraft, setWeekReflectionDraft] = useState("");
+	const [savingReflectionKeys, setSavingReflectionKeys] = useState<string[]>([]);
 	const [updatingTodoIds, setUpdatingTodoIds] = useState<string[]>([]);
 	const [todoEditor, setTodoEditor] = useState<TodoEditorState>({
 		open: false,
@@ -303,6 +323,10 @@ export default function WeekPage() {
 
 	const selectedWeekEnd = useMemo(() => addDays(selectedWeekStart, 6), [selectedWeekStart]);
 	const canGoNext = selectedWeekStart.getTime() < maxAccessibleWeekStart.getTime();
+	const calendarGridTemplateColumns = isInternalScrollEnabled
+		? "72px repeat(7, minmax(120px, 1fr))"
+		: "56px repeat(7, minmax(0, 1fr))";
+	const weekReflectionDayText = useMemo(() => formatDate(selectedWeekEnd), [selectedWeekEnd]);
 
 	const weekDates = useMemo(
 		() => Array.from({ length: 7 }, (_, idx) => addDays(selectedWeekStart, idx)),
@@ -375,7 +399,15 @@ export default function WeekPage() {
 
 			const groupIds = (memberships ?? []).map((row: { group_id: string }) => row.group_id);
 
-			const [personalResult, groupResult, groupsResult, todosResult, weekTodosResult] = await Promise.all([
+			const [
+				personalResult,
+				groupResult,
+				groupsResult,
+				todosResult,
+				weekTodosResult,
+				dailyReflectionsResult,
+				weekReflectionResult,
+			] = await Promise.all([
 				supabase
 					.from("personal_schedule")
 					.select("id, day, color, content")
@@ -407,6 +439,21 @@ export default function WeekPage() {
 					.eq("is_week", true)
 					.eq("day", weekStartText)
 					.order("tag", { ascending: true }),
+				supabase
+					.from("day_reflection")
+					.select("id, day, text, is_week, comment")
+					.eq("user_id", user.id)
+					.eq("is_week", false)
+					.gte("day", weekStartText)
+					.lte("day", weekEndText)
+					.order("day", { ascending: true }),
+				supabase
+					.from("day_reflection")
+					.select("id, day, text, is_week, comment")
+					.eq("user_id", user.id)
+					.eq("is_week", true)
+					.eq("day", weekEndText)
+					.limit(1),
 			]);
 
 			if (!isMounted) return;
@@ -416,7 +463,9 @@ export default function WeekPage() {
 				groupResult.error ||
 				groupsResult.error ||
 				todosResult.error ||
-				weekTodosResult.error
+				weekTodosResult.error ||
+				dailyReflectionsResult.error ||
+				weekReflectionResult.error
 			) {
 				setErrorMessage(
 					personalResult.error?.message ??
@@ -424,6 +473,8 @@ export default function WeekPage() {
 						groupsResult.error?.message ??
 						todosResult.error?.message ??
 						weekTodosResult.error?.message ??
+						dailyReflectionsResult.error?.message ??
+						weekReflectionResult.error?.message ??
 						"予定取得に失敗しました"
 				);
 				setPersonalRows([]);
@@ -431,6 +482,10 @@ export default function WeekPage() {
 				setGroupMap(new Map());
 				setDayTodosByDate({});
 				setWeekTodosByTag({});
+				setDayReflectionsByDate({});
+				setDailyReflectionDrafts({});
+				setWeekReflection(null);
+				setWeekReflectionDraft("");
 				setIsLoadingSchedule(false);
 				setIsCheckingAuth(false);
 				return;
@@ -445,10 +500,16 @@ export default function WeekPage() {
 			const groups = (groupsResult.data as GroupRow[] | null) ?? [];
 			const todos = (todosResult.data as DayTodoRow[] | null) ?? [];
 			const weekTodos = (weekTodosResult.data as DayTodoRow[] | null) ?? [];
+			const dailyReflections = (dailyReflectionsResult.data as DayReflectionRow[] | null) ?? [];
+			const weekReflectionRow = ((weekReflectionResult.data as DayReflectionRow[] | null) ?? [])[0] ?? null;
 			const groupedTodos: Record<string, DayTodoRow[]> = {};
 			const groupedWeekTodos: Record<string, DayTodoRow[]> = {};
+			const groupedReflections: Record<string, DayReflectionRow | null> = {};
+			const reflectionDrafts: Record<string, string> = {};
 			for (const dateText of weekDateTexts) {
 				groupedTodos[dateText] = [];
+				groupedReflections[dateText] = null;
+				reflectionDrafts[dateText] = "";
 			}
 			for (const todo of todos) {
 				if (!groupedTodos[todo.day]) {
@@ -463,6 +524,12 @@ export default function WeekPage() {
 				}
 				groupedWeekTodos[tagKey].push(todo);
 			}
+			for (const reflection of dailyReflections) {
+				if (reflection.day in groupedReflections) {
+					groupedReflections[reflection.day] = reflection;
+					reflectionDrafts[reflection.day] = reflection.text ?? "";
+				}
+			}
 			for (const tagKey of Object.keys(groupedWeekTodos)) {
 				groupedWeekTodos[tagKey].sort((a, b) => {
 					if (a.is_done !== b.is_done) {
@@ -476,6 +543,10 @@ export default function WeekPage() {
 			setGroupMap(new Map(groups.map((group) => [group.id, group])));
 			setDayTodosByDate(groupedTodos);
 			setWeekTodosByTag(groupedWeekTodos);
+			setDayReflectionsByDate(groupedReflections);
+			setDailyReflectionDrafts(reflectionDrafts);
+			setWeekReflection(weekReflectionRow);
+			setWeekReflectionDraft(weekReflectionRow?.text ?? "");
 			setIsLoadingSchedule(false);
 			setIsCheckingAuth(false);
 		};
@@ -964,6 +1035,95 @@ export default function WeekPage() {
 		setReloadKey((prev) => prev + 1);
 	};
 
+	const handleSaveDailyReflection = async (dayText: string) => {
+		if (!currentUserId) {
+			setErrorMessage("ユーザー情報が取得できないため保存できません。");
+			return;
+		}
+
+		const savingKey = `daily:${dayText}`;
+		const text = dailyReflectionDrafts[dayText] ?? "";
+		const target = dayReflectionsByDate[dayText];
+
+		setErrorMessage(null);
+		setSavingReflectionKeys((prev) => [...prev, savingKey]);
+
+		let resultError: { message: string } | null = null;
+		if (target) {
+			const { error } = await supabase
+				.from("day_reflection")
+				.update({ text: text.trim() ? text : null })
+				.eq("id", target.id)
+				.eq("user_id", currentUserId);
+			resultError = error;
+		} else {
+			const { error } = await supabase.from("day_reflection").insert({
+				user_id: currentUserId,
+				day: dayText,
+				text: text.trim() ? text : null,
+				is_week: false,
+			});
+			resultError = error;
+		}
+
+		setSavingReflectionKeys((prev) => prev.filter((key) => key !== savingKey));
+
+		if (resultError) {
+			setErrorMessage(`その日の反省の保存に失敗しました: ${resultError.message}`);
+			return;
+		}
+
+		setReloadKey((prev) => prev + 1);
+	};
+
+	const handleSaveWeekReflection = async () => {
+		if (!currentUserId) {
+			setErrorMessage("ユーザー情報が取得できないため保存できません。");
+			return;
+		}
+
+		const savingKey = "weekly";
+		const text = weekReflectionDraft;
+
+		setErrorMessage(null);
+		setSavingReflectionKeys((prev) => [...prev, savingKey]);
+
+		let resultError: { message: string } | null = null;
+		if (weekReflection) {
+			const { error } = await supabase
+				.from("day_reflection")
+				.update({ text: text.trim() ? text : null })
+				.eq("id", weekReflection.id)
+				.eq("user_id", currentUserId);
+			resultError = error;
+		} else {
+			const { error } = await supabase.from("day_reflection").insert({
+				user_id: currentUserId,
+				day: weekReflectionDayText,
+				text: text.trim() ? text : null,
+				is_week: true,
+			});
+			resultError = error;
+		}
+
+		setSavingReflectionKeys((prev) => prev.filter((key) => key !== savingKey));
+
+		if (resultError) {
+			setErrorMessage(`週間の反省の保存に失敗しました: ${resultError.message}`);
+			return;
+		}
+
+		setReloadKey((prev) => prev + 1);
+	};
+
+	const handleToggleInternalScroll = () => {
+		setIsInternalScrollEnabled((prev) => {
+			const next = !prev;
+			localStorage.setItem(INTERNAL_SCROLL_STORAGE_KEY, next ? "1" : "0");
+			return next;
+		});
+	};
+
 	if (isCheckingAuth) {
 		return (
 			<main className="flex min-h-screen items-center justify-center bg-slate-50 px-6">
@@ -986,6 +1146,13 @@ export default function WeekPage() {
 							</p>
 						</div>
 						<div className="flex items-center gap-2">
+							<button
+								type="button"
+								onClick={handleToggleInternalScroll}
+								className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+							>
+								内部スクロール: {isInternalScrollEnabled ? "あり" : "なし"}
+							</button>
 							<button
 								type="button"
 								onClick={() => {
@@ -1271,10 +1438,16 @@ export default function WeekPage() {
 					</section>
 				)}
 
-				<section className="overflow-auto rounded-2xl border border-slate-200 bg-white shadow-sm max-h-[78vh]">
-					<div className="w-full min-w-[860px]">
+				<section
+					className={`${
+						isInternalScrollEnabled
+							? "max-h-[78vh] overflow-auto"
+							: "max-h-none overflow-visible"
+					} rounded-2xl border border-slate-200 bg-white shadow-sm`}
+				>
+					<div className={`${isInternalScrollEnabled ? "w-full min-w-[860px]" : "w-full min-w-0"}`}>
 						<div className="sticky top-0 z-40 bg-white">
-							<div className="grid border-b border-slate-200" style={{ gridTemplateColumns: "72px repeat(7, minmax(120px, 1fr))" }}>
+							<div className="grid border-b border-slate-200" style={{ gridTemplateColumns: calendarGridTemplateColumns }}>
 								<div className="sticky left-0 z-50 bg-slate-50 px-2 py-3 text-center text-xs font-semibold text-slate-500">時刻</div>
 								{weekDates.map((date, idx) => (
 									<div key={idx} className="border-l border-slate-200 bg-slate-50 px-2 py-3 text-center">
@@ -1286,7 +1459,7 @@ export default function WeekPage() {
 								))}
 							</div>
 
-							<div className="grid border-b border-slate-200 bg-white" style={{ gridTemplateColumns: "72px repeat(7, minmax(120px, 1fr))" }}>
+							<div className="grid border-b border-slate-200 bg-white" style={{ gridTemplateColumns: calendarGridTemplateColumns }}>
 								<div className="sticky left-0 z-40 border-r border-slate-200 bg-slate-50 px-2 py-3 text-center text-xs font-semibold text-slate-500">
 									ToDo
 								</div>
@@ -1298,7 +1471,11 @@ export default function WeekPage() {
 											onClick={(e) => handleTodoCellClick(dayIdx, e)}
 											className={`border-l border-slate-200 px-2 py-2 ${mode === "edit" ? "cursor-copy" : ""}`}
 										>
-											<div className="max-h-36 space-y-2 overflow-y-auto pr-1">
+											<div
+												className={`${
+													isInternalScrollEnabled ? "max-h-36 overflow-y-auto" : "max-h-none overflow-visible"
+												} space-y-2 pr-1`}
+											>
 												{todos.length === 0 ? (
 													<div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2 py-1.5 text-[11px] text-slate-400">
 														ToDoなし
@@ -1349,12 +1526,14 @@ export default function WeekPage() {
 							</div>
 						</div>
 
-						<div className="grid" style={{ gridTemplateColumns: "72px repeat(7, minmax(120px, 1fr))" }}>
+						<div className="grid" style={{ gridTemplateColumns: calendarGridTemplateColumns }}>
 							<div className="sticky left-0 z-20 relative border-r border-slate-200 bg-slate-50" style={{ height: `${(END_HOUR - START_HOUR) * HOUR_ROW_HEIGHT}px` }}>
 								{timeLabels.map((label, idx) => (
 									<div
 										key={label}
-										className="absolute left-0 right-0 border-t border-slate-200 px-2 text-[10px] text-slate-500"
+										className={`absolute left-0 right-0 border-t border-slate-200 px-2 text-[10px] text-slate-500 ${
+											idx === timeLabels.length - 1 ? "-translate-y-full" : ""
+										}`}
 										style={{ top: `${idx * HOUR_ROW_HEIGHT}px` }}
 									>
 										{label}
@@ -1417,6 +1596,82 @@ export default function WeekPage() {
 								</div>
 							))}
 						</div>
+					</div>
+				</section>
+
+				<section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+					<div className="flex items-center justify-between gap-3">
+						<h2 className="text-base font-semibold text-slate-900">その日の反省</h2>
+						{mode === "view" && <p className="text-xs text-slate-500">閲覧モードでは編集できません</p>}
+					</div>
+					<div className="mt-3 grid gap-2" style={{ gridTemplateColumns: calendarGridTemplateColumns }}>
+						<div className="rounded-lg bg-slate-50 px-2 py-2 text-center text-xs font-semibold text-slate-500">反省</div>
+						{weekDates.map((date, idx) => {
+							const dayText = weekDateTexts[idx];
+							const savingKey = `daily:${dayText}`;
+							const isSavingReflection = savingReflectionKeys.includes(savingKey);
+							const teacherComment = dayReflectionsByDate[dayText]?.comment ?? "";
+							return (
+								<div key={`reflection-${dayText}`} className="rounded-lg border border-slate-200 bg-slate-50/70 p-2">
+									<p className={`text-xs font-semibold ${getWeekendHeaderClass(idx)}`}>{displayDateLabel(date)}</p>
+									<textarea
+										value={dailyReflectionDrafts[dayText] ?? ""}
+										onChange={(e) =>
+											setDailyReflectionDrafts((prev) => ({
+												...prev,
+												[dayText]: e.target.value,
+											}))
+										}
+										disabled={mode !== "edit" || isSavingReflection}
+										rows={5}
+										className="mt-1 w-full resize-y rounded-lg border border-slate-300 bg-white px-2 py-2 text-xs text-slate-700 outline-none focus:border-slate-500 disabled:bg-slate-100 disabled:text-slate-500"
+										placeholder="その日の振り返りを入力"
+									/>
+									{teacherComment && (
+										<p className="mt-1 rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-700">先生コメント: {teacherComment}</p>
+									)}
+									<button
+										type="button"
+										onClick={() => handleSaveDailyReflection(dayText)}
+										disabled={mode !== "edit" || isSavingReflection}
+										className="mt-2 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
+									>
+										{isSavingReflection ? "保存中..." : "保存"}
+									</button>
+								</div>
+							);
+						})}
+					</div>
+				</section>
+
+				<section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+					<div className="flex items-center justify-between gap-3">
+						<div>
+							<h2 className="text-base font-semibold text-slate-900">週間の反省</h2>
+							<p className="mt-1 text-xs text-slate-500">保存日: この週の日曜日 ({displayDateLabel(selectedWeekEnd)})</p>
+						</div>
+						{mode === "view" && <p className="text-xs text-slate-500">閲覧モードでは編集できません</p>}
+					</div>
+					<textarea
+						value={weekReflectionDraft}
+						onChange={(e) => setWeekReflectionDraft(e.target.value)}
+						disabled={mode !== "edit" || savingReflectionKeys.includes("weekly")}
+						rows={6}
+						className="mt-3 w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 outline-none focus:border-slate-500 disabled:bg-slate-100 disabled:text-slate-500"
+						placeholder="1週間の振り返りを入力"
+					/>
+					{weekReflection?.comment && (
+						<p className="mt-2 rounded bg-amber-50 px-3 py-2 text-xs text-amber-700">先生コメント: {weekReflection.comment}</p>
+					)}
+					<div className="mt-2 flex justify-end">
+						<button
+							type="button"
+							onClick={handleSaveWeekReflection}
+							disabled={mode !== "edit" || savingReflectionKeys.includes("weekly")}
+							className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
+						>
+							{savingReflectionKeys.includes("weekly") ? "保存中..." : "週間の反省を保存"}
+						</button>
 					</div>
 				</section>
 
