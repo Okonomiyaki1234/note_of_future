@@ -289,6 +289,7 @@ export default function WeekPage() {
 		}
 		return window.localStorage.getItem(INTERNAL_SCROLL_STORAGE_KEY) !== "0";
 	});
+	const [quickJumpDate, setQuickJumpDate] = useState(() => formatDate(now));
 	const [reloadKey, setReloadKey] = useState(0);
 	const [personalRows, setPersonalRows] = useState<PersonalScheduleRow[]>([]);
 	const [groupRows, setGroupRows] = useState<GroupScheduleRow[]>([]);
@@ -1124,6 +1125,30 @@ export default function WeekPage() {
 		});
 	};
 
+	const handleQuickJumpWeek = () => {
+		const trimmed = quickJumpDate.trim();
+		if (!trimmed) {
+			setErrorMessage("移動したい日付を入力してください。");
+			return;
+		}
+
+		const targetDate = new Date(`${trimmed}T00:00:00`);
+		if (Number.isNaN(targetDate.getTime())) {
+			setErrorMessage("日付の形式が正しくありません。");
+			return;
+		}
+
+		const targetWeekStart = getStartOfWeekMonday(targetDate);
+		if (targetWeekStart.getTime() > maxAccessibleWeekStart.getTime()) {
+			setSelectedWeekStart(maxAccessibleWeekStart);
+			setErrorMessage("閲覧可能範囲を超えるため、移動可能な最新週を表示しました。");
+			return;
+		}
+
+		setErrorMessage(null);
+		setSelectedWeekStart(targetWeekStart);
+	};
+
 	if (isCheckingAuth) {
 		return (
 			<main className="flex min-h-screen items-center justify-center bg-slate-50 px-6">
@@ -1146,6 +1171,21 @@ export default function WeekPage() {
 							</p>
 						</div>
 						<div className="flex items-center gap-2">
+							<div className="flex items-center gap-1.5 rounded-lg border border-slate-300 px-2 py-1.5">
+								<input
+									type="date"
+									value={quickJumpDate}
+									onChange={(e) => setQuickJumpDate(e.target.value)}
+									className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-700 outline-none focus:border-slate-400"
+								/>
+								<button
+									type="button"
+									onClick={handleQuickJumpWeek}
+									className="rounded border border-slate-300 px-2 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+								>
+									日付移動
+								</button>
+							</div>
 							<button
 								type="button"
 								onClick={handleToggleInternalScroll}
