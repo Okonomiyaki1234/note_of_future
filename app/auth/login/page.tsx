@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { hasAllowedEmailConfig, isAllowedEmail } from "@/lib/auth";
 import { supabase, supabaseEnvError } from "@/lib/supabase";
 
-export default function LoginPage() {
+function LoginPageInner() {
 	const router = useRouter();
 	const searchParams = useSearchParams();
 	const [isLoading, setIsLoading] = useState(false);
@@ -143,5 +143,21 @@ export default function LoginPage() {
 				)}
 			</main>
 		</div>
+	);
+}
+
+export default function LoginPage() {
+	return (
+		<Suspense
+			fallback={
+				<div className="flex min-h-screen items-center justify-center bg-gradient-to-b from-sky-100 via-blue-50 to-cyan-50 px-6">
+					<p className="rounded-xl bg-white/80 px-5 py-3 text-sm font-medium text-slate-700 shadow-sm">
+						読み込み中...
+					</p>
+				</div>
+			}
+		>
+			<LoginPageInner />
+		</Suspense>
 	);
 }
