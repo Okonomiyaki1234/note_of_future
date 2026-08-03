@@ -1225,6 +1225,12 @@ export default function WeekPage() {
 							>
 								Homeへ
 							</Link>
+							<Link
+								href="/mypage"
+								className="rounded-lg border border-sky-300 px-3 py-2 text-sm font-semibold text-sky-700 hover:bg-sky-50"
+							>
+								マイページ
+							</Link>
 							<button
 								type="button"
 								onClick={() => setSelectedWeekStart((prev) => addDays(prev, -7))}
