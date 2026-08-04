@@ -112,12 +112,14 @@ CREATE TABLE public.achievement (
 -- read_record テーブル
 -- =============================================
 CREATE TABLE public.read_record (
-  id        UUID    PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id   UUID    NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
-  title     TEXT    NOT NULL,
-  author    TEXT,
-  comment   TEXT,
-  is_public BOOLEAN NOT NULL DEFAULT false  -- true: 全ユーザーに公開
+  id         UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id    UUID        NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  title      TEXT        NOT NULL,
+  author     TEXT,
+  comment    TEXT,
+  is_public  BOOLEAN     NOT NULL DEFAULT false,  -- true: 全ユーザーに公開
+  read_at    DATE        NOT NULL DEFAULT CURRENT_DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- =============================================
@@ -228,3 +230,93 @@ CREATE POLICY "group_schedule: member or teacher" ON public.group_schedule
         AND p_g.user_id = auth.uid()
     )
   );
+
+-- =============================================
+-- ランキング関数（SECURITY DEFINER でRLSをバイパスして集計）
+-- =============================================
+
+-- 今月の読書数ランキング（全体）
+CREATE OR REPLACE FUNCTION public.ranking_monthly(p_from DATE, p_to DATE, p_user_id UUID)
+RETURNS TABLE(user_id UUID, display_name TEXT, grade INT, cnt BIGINT, rank BIGINT, is_self BOOLEAN)
+LANGUAGE sql SECURITY DEFINER STABLE AS $$
+  WITH counts AS (
+    SELECT r.user_id, u.name AS display_name, u.grade, COUNT(*) AS cnt
+    FROM public.read_record r JOIN public.users u ON u.id = r.user_id
+    WHERE r.is_public = true AND r.read_at >= p_from AND r.read_at <= p_to
+    GROUP BY r.user_id, u.name, u.grade
+  ), ranked AS (
+    SELECT user_id, display_name, grade, cnt,
+           RANK() OVER (ORDER BY cnt DESC) AS rank_num
+    FROM counts
+  )
+  SELECT user_id, display_name, grade, cnt, rank_num AS rank, (user_id = p_user_id) AS is_self
+  FROM ranked WHERE rank_num <= 10 OR user_id = p_user_id ORDER BY rank_num;
+$$;
+
+-- 累計読書数ランキング（全体）
+CREATE OR REPLACE FUNCTION public.ranking_total(p_user_id UUID)
+RETURNS TABLE(user_id UUID, display_name TEXT, grade INT, cnt BIGINT, rank BIGINT, is_self BOOLEAN)
+LANGUAGE sql SECURITY DEFINER STABLE AS $$
+  WITH counts AS (
+    SELECT r.user_id, u.name AS display_name, u.grade, COUNT(*) AS cnt
+    FROM public.read_record r JOIN public.users u ON u.id = r.user_id
+    WHERE r.is_public = true
+    GROUP BY r.user_id, u.name, u.grade
+  ), ranked AS (
+    SELECT user_id, display_name, grade, cnt,
+           RANK() OVER (ORDER BY cnt DESC) AS rank_num
+    FROM counts
+  )
+  SELECT user_id, display_name, grade, cnt, rank_num AS rank, (user_id = p_user_id) AS is_self
+  FROM ranked WHERE rank_num <= 10 OR user_id = p_user_id ORDER BY rank_num;
+$$;
+
+-- 今月の読書数ランキング（学年内）
+CREATE OR REPLACE FUNCTION public.ranking_monthly_grade(p_from DATE, p_to DATE, p_user_id UUID, p_grade INT)
+RETURNS TABLE(user_id UUID, display_name TEXT, grade INT, cnt BIGINT, rank BIGINT, is_self BOOLEAN)
+LANGUAGE sql SECURITY DEFINER STABLE AS $$
+  WITH counts AS (
+    SELECT r.user_id, u.name AS display_name, u.grade, COUNT(*) AS cnt
+    FROM public.read_record r JOIN public.users u ON u.id = r.user_id
+    WHERE r.is_public = true AND u.grade = p_grade
+      AND r.read_at >= p_from AND r.read_at <= p_to
+    GROUP BY r.user_id, u.name, u.grade
+  ), ranked AS (
+    SELECT user_id, display_name, grade, cnt,
+           RANK() OVER (ORDER BY cnt DESC) AS rank_num
+    FROM counts
+  )
+  SELECT user_id, display_name, grade, cnt, rank_num AS rank, (user_id = p_user_id) AS is_self
+  FROM ranked WHERE rank_num <= 10 OR user_id = p_user_id ORDER BY rank_num;
+$$;
+
+-- 累計読書数ランキング（学年内）
+CREATE OR REPLACE FUNCTION public.ranking_grade_total(p_user_id UUID, p_grade INT)
+RETURNS TABLE(user_id UUID, display_name TEXT, grade INT, cnt BIGINT, rank BIGINT, is_self BOOLEAN)
+LANGUAGE sql SECURITY DEFINER STABLE AS $$
+  WITH counts AS (
+    SELECT r.user_id, u.name AS display_name, u.grade, COUNT(*) AS cnt
+    FROM public.read_record r JOIN public.users u ON u.id = r.user_id
+    WHERE r.is_public = true AND u.grade = p_grade
+    GROUP BY r.user_id, u.name, u.grade
+  ), ranked AS (
+    SELECT user_id, display_name, grade, cnt,
+           RANK() OVER (ORDER BY cnt DESC) AS rank_num
+    FROM counts
+  )
+  SELECT user_id, display_name, grade, cnt, rank_num AS rank, (user_id = p_user_id) AS is_self
+  FROM ranked WHERE rank_num <= 10 OR user_id = p_user_id ORDER BY rank_num;
+$$;
+
+-- 直近の公開読書記録（全体または学年内）
+CREATE OR REPLACE FUNCTION public.recent_public_records(p_grade INT DEFAULT NULL)
+RETURNS TABLE(user_id UUID, display_name TEXT, grade INT, title TEXT, author TEXT, read_at DATE)
+LANGUAGE sql SECURITY DEFINER STABLE AS $$
+  SELECT r.user_id, u.name AS display_name, u.grade, r.title, r.author, r.read_at
+  FROM public.read_record r JOIN public.users u ON u.id = r.user_id
+  WHERE r.is_public = true
+    AND (p_grade IS NULL OR u.grade = p_grade)
+  ORDER BY r.read_at DESC, r.created_at DESC
+  LIMIT 10;
+$$;
+
